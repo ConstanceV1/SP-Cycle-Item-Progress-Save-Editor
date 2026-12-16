@@ -26,3 +26,29 @@ test('HTTP server binds loopback and protects writes/static files',async()=>{
  const html=await(await fetch(base+'/')).text();assert(html.includes('X-SPC-Session'));assert(html.includes(token));
  }finally{child.kill();}
 });
+
+test('desktop server starts on a free local port even when its old port is occupied', async t => {
+ const http = require('node:http');
+ const { once } = require('node:events');
+ const otherApp = http.createServer((_req, res) => res.end('another application'));
+ otherApp.listen(0, '127.0.0.1');
+ await once(otherApp, 'listening');
+ t.after(() => otherApp.close());
+ const originalPort = process.env.PORT;
+ process.env.PORT = String(otherApp.address().port);
+ t.after(() => {
+  if (originalPort === undefined) delete process.env.PORT;
+  else process.env.PORT = originalPort;
+ });
+
+ const { startServer } = require('../server');
+ const editor = await startServer();
+ t.after(() => editor.close());
+ const { address, port } = editor.address();
+ assert.equal(address, '127.0.0.1');
+ assert.notEqual(port, otherApp.address().port);
+ const origin = `http://${address}:${port}`;
+ const health = await fetch(origin + '/api/health', { headers: { Origin: origin } });
+ assert.equal(health.status, 200);
+ assert.equal((await health.json()).application, 'spcycle-editor');
+});

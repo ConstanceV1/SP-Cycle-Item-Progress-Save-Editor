@@ -9,7 +9,6 @@ const {scopeDatabase,validateWrite}=require('./editor-safety');
 const fs=require('fs');
 const SESSION=process.env.SPC_EDITOR_SESSION || crypto.randomBytes(32).toString('hex');
 const app = express();
-const PORT = process.env.PORT || 3000;
 
 // MongoDB connection details
 const MONGO_URL = process.env.MONGO_URL || 'mongodb://localhost:27017';
@@ -38,7 +37,8 @@ function generateAnonymousId() {
 // Middleware
 app.use((req,res,next)=>{
  const origin=req.get('Origin');
- if(origin && !['http://localhost:'+PORT,'http://127.0.0.1:'+PORT].includes(origin))return res.status(403).json({message:'Untrusted origin'});
+ const port = req.socket.localPort;
+ if(origin && !['http://localhost:'+port,'http://127.0.0.1:'+port].includes(origin))return res.status(403).json({message:'Untrusted origin'});
  if(req.path.startsWith('/api/') && req.path!='/api/health' && req.get('X-SPC-Session')!==SESSION)return res.status(403).json({message:'Open the editor desktop application to continue.'});
  next();
 });
@@ -1014,57 +1014,30 @@ app.use((req, res) => {
 // GRACEFUL SHUTDOWN
 // ============================================================
 
-process.on('SIGINT', async () => {
-    console.log('\nShutting down server...');
-    if (client) {
-        await client.close();
-        console.log('MongoDB connection closed');
+function startServer(port = 0) {
+    return new Promise((resolve, reject) => {
+        const server = app.listen(port, '127.0.0.1');
+        server.once('error', reject);
+        server.once('listening', () => {
+            server.removeListener('error', reject);
+            resolve(server);
+        });
+    });
+}
+
+if (require.main === module) {
+    for (const signal of ['SIGINT', 'SIGTERM']) {
+        process.on(signal, async () => {
+            if (client) await client.close();
+            process.exit(0);
+        });
     }
-    process.exit(0);
-});
+    startServer(Number(process.env.PORT || 3000)).then(server => {
+        console.log(`Editor server listening on http://127.0.0.1:${server.address().port}`);
+    }).catch(error => {
+        console.error('Could not start the editor server:', error.message);
+        process.exitCode = 1;
+    });
+}
 
-process.on('SIGTERM', async () => {
-    console.log('SIGTERM received, shutting down gracefully...');
-    if (client) {
-        await client.close();
-        console.log('MongoDB connection closed');
-    }
-    process.exit(0);
-});
-
-// ============================================================
-// START SERVER
-// ============================================================
-
-app.listen(PORT, '127.0.0.1', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-    console.log('='.repeat(50));
-    console.log('SP Cycle Item/Progress Save Editor Backend');
-    console.log('='.repeat(50));
-    console.log('Target MongoDB Configuration:');
-    console.log(`  URL: ${MONGO_URL}`);
-    console.log(`  Database: ${DB_NAME}`);
-    console.log(`  Collection: ${COLLECTION_NAME}`);
-    console.log(`  Looking for key: "${INVENTORY_KEY}"`);
-    console.log('');
-    console.log('📝 This system will automatically find any user document');
-    console.log(`   that contains the "${INVENTORY_KEY}" key.`);
-    console.log('   No need to specify a specific ObjectID!');
-    console.log('');
-    console.log('Available Endpoints:');
-    console.log('  POST /api/connect          - Connect to MongoDB');
-    console.log('  GET  /api/inventory        - Load inventory');
-    console.log('  PUT  /api/inventory        - Save inventory');
-    console.log('  POST /api/faction          - Max faction');
-    console.log('  POST /api/generator-fix    - Fix generator');
-    console.log('  POST /api/max-quarters     - Max player quarters');
-    console.log('  POST /api/max-tech-tree    - Max tech tree');
-    console.log('  GET  /api/user-data        - Get user data structure');
-    console.log('  GET  /api/list-users       - List users with inventory data');
-    console.log('  GET  /api/health           - Health check');
-    console.log('='.repeat(50));
-    console.log('Open http://localhost:3000 in your browser to start');
-    console.log('');
-});
-
-module.exports = app;
+module.exports = { startServer };

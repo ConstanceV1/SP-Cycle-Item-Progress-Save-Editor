@@ -2,17 +2,38 @@ const { app, BrowserWindow, Menu, shell, dialog, ipcMain } = require('electron')
 const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
-const AutoUpdater = require('./updater'); // Add auto-updater
 
-// Keep a global reference of the window object
 let mainWindow;
-let serverProcess;
-let autoUpdater; // Auto-updater instance
-const SERVER_PORT = 3000;
-const SERVER_URL = `http://127.0.0.1:${SERVER_PORT}`;
-const SESSION=require('crypto').randomBytes(32).toString('hex');
-process.env.SPC_EDITOR_SESSION=SESSION;
-process.env.SPC_EDITOR_BACKUPS=path.join(app.getPath('userData'),'backups');
+let editorServer;
+let autoUpdater;
+let updateTimer;
+let creatingWindow = false;
+const startupLog = path.join(app.getPath('userData'), 'startup.log');
+
+function logStartup(message) {
+  try {
+    fs.mkdirSync(path.dirname(startupLog), { recursive: true });
+    if (fs.existsSync(startupLog) && fs.statSync(startupLog).size > 256 * 1024) {
+      fs.renameSync(startupLog, startupLog + '.previous');
+    }
+    fs.appendFileSync(startupLog, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
+  } catch (error) {
+    console.error('Could not write startup log:', error.message);
+  }
+}
+
+function showStartupFailure(error) {
+  logStartup('Startup failed: ' + error.message);
+  dialog.showErrorBox('SP Cycle Editor could not open',
+    `${error.message}\n\nSend this log to support if the problem continues.\n${startupLog}`);
+}
+
+logStartup(`Starting Editor ${app.getVersion()} on ${process.platform} ${process.arch}`);
+app.on('child-process-gone', (_event, details) => {
+  if (details.reason !== 'clean-exit') {
+    logStartup(`${details.type} process exited: ${details.reason} (${details.exitCode})`);
+  }
+});
 
 // Enable live reload for development
 if (process.env.NODE_ENV === 'development') {
@@ -26,87 +47,106 @@ if (process.env.NODE_ENV === 'development') {
   }
 }
 
-function createWindow() {
-  // Create the browser window
-  mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 1000,
-    minWidth: 1200,
-    minHeight: 800,
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      enableRemoteModule: false,
-      webSecurity: true,
-      preload: path.join(__dirname, 'preload.js')
-    },
-    icon: getIconPath(),
-    title: 'The Cycle: Reborn Save Editor',
-    show: false, // Don't show until ready
-    titleBarStyle: 'hidden', // Hide the default title bar
-    frame: false // Remove the window frame completely
-  });
+async function createWindow() {
+  if (mainWindow || creatingWindow) return;
+  creatingWindow = true;
+  let window;
+  try {
+    if (!editorServer) {
+      editorServer = await require('./server').startServer();
+      editorServer.on('error', error => logStartup('Local server error: ' + error.message));
+    }
+    const serverUrl = `http://127.0.0.1:${editorServer.address().port}`;
+    logStartup('Local server listening at ' + serverUrl);
 
-  // Initialize auto-updater
-  autoUpdater = new AutoUpdater({
-    githubOwner: 'ConstanceV1', // Replace with your GitHub username
-    githubRepo: 'SP-Cycle-Item-Progress-Save-Editor' // Fixed repo name
-  });
-
-  // Create application menu
-  createMenu();
-
-  // Start the Express server
-startServer()
-    .then(() => {
-      console.log('Server started, loading application...');
-      // Load the app
-      mainWindow.loadURL(SERVER_URL + '?v=' + Date.now());
-      if (!app.isPackaged && process.env.NODE_ENV==='development') mainWindow.webContents.openDevTools();
-      // Show window when ready
-      mainWindow.once('ready-to-show', () => {
-        mainWindow.show();
-
-        // Focus on window
-        if (process.platform === 'darwin') {
-          app.dock.show();
-        }
-        mainWindow.focus();
-
-        // Check for updates after window is shown (only in production)
-        if (app.isPackaged) {
-          setTimeout(() => {
-            autoUpdater.checkForUpdates();
-          }, 3000); // Wait 3 seconds after startup
-        }
-      });
-    })
-    .catch((error) => {
-      console.error('Failed to start server:', error);
-      showErrorDialog('Server Error', `Failed to start the internal server: ${error.message}`);
+    window = new BrowserWindow({
+      width: 1400,
+      height: 1000,
+      minWidth: 1200,
+      minHeight: 800,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        webSecurity: true,
+        preload: path.join(__dirname, 'preload.js')
+      },
+      icon: getIconPath(),
+      title: 'The Cycle: Reborn Save Editor',
+      backgroundColor: '#131820',
+      show: false,
+      titleBarStyle: 'hidden',
+      frame: false
+    });
+    mainWindow = window;
+    window.on('closed', () => {
+      mainWindow = null;
+      clearTimeout(updateTimer);
+    });
+    window.webContents.setWindowOpenHandler(({ url }) => {
+      openExternal(url);
+      return { action: 'deny' };
+    });
+    window.webContents.on('will-navigate', (event, url) => {
+      if (new URL(url).origin !== serverUrl) {
+        event.preventDefault();
+        openExternal(url);
+      }
+    });
+    let loaded = false;
+    window.webContents.on('render-process-gone', (_event, details) => {
+      const error = new Error(`The editor display stopped (${details.reason}, code ${details.exitCode}).`);
+      logStartup(error.message);
+      if (loaded && !window.isDestroyed()) {
+        showStartupFailure(error);
+        window.close();
+      }
     });
 
-  // Handle window closed
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
+    await loadEditorPage(window, serverUrl);
+    if (window.isDestroyed()) return;
+    loaded = true;
+    window.show();
+    window.focus();
+    logStartup('Editor window opened');
 
-  // Handle external links
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
-    return { action: 'deny' };
-  });
-
-  // Handle navigation
-  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    const parsedUrl = new URL(navigationUrl);
-
-    // Allow navigation to our server
-    if (parsedUrl.origin !== SERVER_URL) {
-      event.preventDefault();
-      shell.openExternal(navigationUrl);
+    if (!app.isPackaged && process.env.NODE_ENV === 'development') {
+      window.webContents.openDevTools();
     }
+    try {
+      const AutoUpdater = require('./updater');
+      autoUpdater ??= new AutoUpdater();
+      if (app.isPackaged) {
+        updateTimer = setTimeout(() => void autoUpdater.checkForUpdates(), 3000);
+      }
+    } catch (error) {
+      logStartup('Update checker could not start: ' + error.message);
+    }
+  } catch (error) {
+    if (!window || !window.isDestroyed()) {
+      showStartupFailure(error);
+      app.quit();
+    }
+  } finally {
+    creatingWindow = false;
+  }
+}
+
+async function loadEditorPage(window, serverUrl) {
+  let timeoutId;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error('The editor page did not load within 30 seconds.')), 30000);
   });
+  try {
+    await Promise.race([window.loadURL(serverUrl), timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function openExternal(url) {
+  if (/^https?:\/\//i.test(url)) {
+    shell.openExternal(url).catch(error => logStartup('Could not open an external link: ' + error.code));
+  }
 }
 
 function getIconPath() {
@@ -127,193 +167,30 @@ function getIconPath() {
   return undefined; // Use default Electron icon
 }
 
-function getNodeExecutable() {
-  // In packaged app, use the bundled Node.js
-  if (app.isPackaged) {
-    if (process.platform === 'win32') {
-      return process.execPath; // Use Electron's node
-    } else {
-      return process.execPath; // Use Electron's node on other platforms too
-    }
-  } else {
-    // In development, use system node
-    return 'node';
-  }
-}
-
-function startServer() {
-  return new Promise((resolve, reject) => {
-    // Check if server is already running
-    const http = require('http');
-    const request = http.request({
-      hostname: '127.0.0.1',
-      headers: {'X-SPC-Session':SESSION},
-      port: SERVER_PORT,
-      path: '/api/health',
-      method: 'GET',
-      timeout: 1000
-    }, (res) => {
-      res.resume(); request.destroy(); reject(new Error('Port 3000 is occupied. Close the other editor or application and retry.'));
-    });
-
-    request.on('error', () => {
-      // Server not running, start it
-      console.log('Starting Express server...');
-
-      const serverScript = path.join(__dirname, 'server.js');
-
-      // Check if server.js exists
-      if (!fs.existsSync(serverScript)) {
-        reject(new Error('server.js not found'));
-        return;
-      }
-
-      const nodeExecutable = getNodeExecutable();
-      console.log('Using Node executable:', nodeExecutable);
-      console.log('Server script path:', serverScript);
-
-      // For packaged apps, we need to use Electron's node and set up the environment
-      const spawnOptions = {
-        cwd: __dirname,
-        env: { ELECTRON_RUN_AS_NODE:'1',
-          ...process.env,
-          PORT: SERVER_PORT,
-          NODE_ENV: app.isPackaged ? 'production' : process.env.NODE_ENV
-        },
-        stdio: process.env.NODE_ENV === 'development' ? 'inherit' : 'pipe'
-      };
-
-      // In packaged app, we run the server script directly with Electron's node
-      if (app.isPackaged) {
-        // Try to run server in the same process first
-        try {
-          console.log('Starting server in same process...');
-          require(serverScript);
-
-          // Wait a moment for server to start
-          setTimeout(() => {
-            checkServerHealth()
-              .then(resolve)
-              .catch(reject);
-          }, 2000);
-
-          return;
-        } catch (error) {
-          console.log('Failed to start server in same process, trying spawn...');
-        }
-      }
-
-      // Fallback: spawn new process
-      serverProcess = spawn(nodeExecutable, [serverScript], spawnOptions);
-
-      serverProcess.on('error', (error) => {
-        console.error('Server process error:', error);
-        reject(error);
-      });
-
-      serverProcess.on('exit', (code) => {
-        console.log(`Server process exited with code ${code}`);
-        if (code !== 0 && mainWindow) {
-          showErrorDialog('Server Crashed', `The internal server stopped unexpectedly (code: ${code})`);
-        }
-      });
-
-      // Wait for server to be ready
-      setTimeout(() => {
-        checkServerHealth()
-          .then(resolve)
-          .catch(reject);
-      }, 3000);
-    });
-
-    request.on('timeout',()=>request.destroy(new Error('Editor server timed out')));
-    request.end();
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   });
-}
-
-function checkServerHealth() {
-  return new Promise((resolve, reject) => {
-    let attempts = 0;
-    const maxAttempts = 30; // 15 seconds
-
-    const checkServer = () => {
-      attempts++;
-
-      const http = require('http');
-      const request = http.request({
-        hostname: '127.0.0.1',
-      headers: {'X-SPC-Session':SESSION},
-        port: SERVER_PORT,
-        path: '/api/health',
-        method: 'GET',
-        timeout: 500
-      }, (res) => {
-let body='';res.on('data',c=>{body+=c;if(body.length>16384)request.destroy(new Error('Unexpected server response'));});
-        res.on('end',()=>{try{const v=JSON.parse(body);if(res.statusCode!==200||v.application!=='spcycle-editor'||v.session!==SESSION)throw Error('Port 3000 belongs to a different application.');resolve();}catch(e){reject(e);}});
-      });
-
-      request.on('error', () => {
-        if (attempts < maxAttempts) {
-          setTimeout(checkServer, 500);
-        } else {
-          reject(new Error('Server failed to start within timeout period'));
-        }
-      });
-
-      request.on('timeout',()=>request.destroy(new Error('Editor server timed out')));
-    request.end();
-    };
-
-    checkServer();
+  app.whenReady().then(() => {
+    Menu.setApplicationMenu(null);
+    void createWindow();
+    app.on('activate', () => void createWindow());
+  }).catch(error => {
+    showStartupFailure(error);
+    app.quit();
   });
+} else {
+  app.quit();
 }
-
-function createMenu() {
-  // Hide the menu bar completely
-  Menu.setApplicationMenu(null);
-}
-
-function showAboutDialog() {
-  dialog.showMessageBox(mainWindow, {
-    type: 'info',
-    title: 'About The Cycle: Reborn Save Editor',
-    message: 'The Cycle: Reborn Save Editor',
-    detail: `Version: ${app.getVersion()}\n\nA desktop application for editing The Cycle: Reborn save files through MongoDB.\n\nCreated by the community for the community.\n\nFeatures automatic updates from GitHub releases.`,
-    buttons: ['OK']
-  });
-}
-
-function showErrorDialog(title, message) {
-  dialog.showErrorBox(title, message);
-}
-
-// App event handlers
-app.whenReady().then(() => {
-  createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
-  });
-});
 
 app.on('window-all-closed', () => {
-  // Kill server process
-  if (serverProcess) {
-    serverProcess.kill();
-  }
-
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  if (process.platform !== 'darwin') app.quit();
 });
 
 app.on('before-quit', () => {
-  // Kill server process
-  if (serverProcess) {
-    serverProcess.kill();
-  }
+  editorServer?.close();
 });
 
 // Handle protocol for deep linking (optional)
